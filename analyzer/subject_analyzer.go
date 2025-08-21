@@ -2,92 +2,98 @@
 package analyzer
 
 import (
+	"encoding/csv"
 	"fmt"
-	"goPharma/gmailclient"
 	"log"
+	"os"
 	"regexp"
 	"sync"
+
+	"goPharma/gmailclient"
 
 	"google.golang.org/api/gmail/v1"
 )
 
-// InvoiceData representa una factura filtrada, incluyendo su ID de mensaje.
-type InvoiceData struct {
-	MessageID      string
-	NIT            string
-	CompanyName    string
-	InvoiceNumber  string
-	Consecutive    string
-	CommercialName string
+// This helper function is moved here from the main package to avoid circular dependencies.
+func writeMessageIDsToCSV(messageIDs []string, filename string) error {
+	file, err := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("no se pudo abrir o crear el archivo de pendientes '%s': %w", filename, err)
+	}
+	defer file.Close()
+
+	writer := csv.NewWriter(file)
+	defer writer.Flush()
+
+	// Write header only if the file is new/empty
+	stat, _ := file.Stat()
+	if stat != nil && stat.Size() == 0 {
+		if err := writer.Write([]string{"MessageID"}); err != nil {
+			return err
+		}
+	}
+
+	for _, id := range messageIDs {
+		if err := writer.Write([]string{id}); err != nil {
+			// Log the error but continue trying to write others
+			log.Printf("Advertencia: no se pudo escribir el MessageID %s al archivo de pendientes: %v", id, err)
+		}
+	}
+	return nil
 }
 
-// AnalyzeAndFilterSubjects escanea correos, los filtra con Regex y guarda los resultados en un CSV.
-func AnalyzeAndFilterSubjects(srv *gmail.Service, csvFilename string) ([]InvoiceData, error) {
+// AnalyzeAndFilterSubjects scans all emails, filters them by subject, and saves the results.
+// It now correctly handles failed metadata fetches.
+func AnalyzeAndFilterSubjects(srv *gmail.Service, csvFilename string, pendingCsvFilename string) ([]InvoiceData, error) {
 	log.Println("Iniciando Fase 1: Análisis de Asuntos...")
 
-	// Expresión regular para validar y capturar las partes del asunto.
-	// ^ - inicio de la línea
-	// ([^;]+) - Grupo de captura 1: Uno o más caracteres que no son ';'
-	// $ - final de la línea
+	// Regex to capture the parts of the subject line.
 	re := regexp.MustCompile(`^([^;]+);([^;]+);([^;]+);([^;]+);([^;]+)$`)
 
-	// 1. Obtener la lista de TODOS los IDs de mensajes.
-	// Una query vacía "" trae todos los correos. ¡Esto puede ser lento si tienes muchos!
-	log.Println("Obteniendo lista de todos los mensajes (esto puede tardar)...")
+	log.Println("Obteniendo la lista completa de mensajes (esto puede tardar)...")
 	var allMessages []*gmail.Message
 	pageToken := ""
-
 	for {
-		// Llamar a ListMessages con el pageToken para obtener la siguiente página de resultados
-		// Es posible que necesites modificar ListMessages en tu paquete gmailclient
-		// para aceptar un pageToken y un maxResults.
-		// Por ejemplo: gmailclient.ListMessages(srv, query, pageToken, maxResults)
-		// Para obtener el máximo permitido por solicitud, usa maxResults: 500
-		messagesResponse, err := gmailclient.ListMessagesWithPagination(srv, "", pageToken)
+		resp, err := gmailclient.ListMessagesWithPagination(srv, "", pageToken)
 		if err != nil {
 			return nil, fmt.Errorf("no se pudo obtener la lista de mensajes: %w", err)
 		}
-
-		allMessages = append(allMessages, messagesResponse.Messages...)
-
-		// Comprobar si hay un nextPageToken para continuar con la paginación
-		if messagesResponse.NextPageToken == "" {
-			break // No hay más páginas, salir del bucle
+		allMessages = append(allMessages, resp.Messages...)
+		if resp.NextPageToken == "" {
+			break // No more pages
 		}
-		pageToken = messagesResponse.NextPageToken
+		pageToken = resp.NextPageToken
 	}
 	log.Printf("Se encontraron %d mensajes en total. Analizando metadatos...", len(allMessages))
 
 	var (
-		filteredInvoicesMu sync.Mutex // Mutex para proteger filteredInvoices
+		filteredInvoicesMu sync.Mutex
+		pendingMessagesMu  sync.Mutex
 		filteredInvoices   []InvoiceData
-		wg                 sync.WaitGroup           // Para esperar a que todas las goroutines terminen
-		messageIDs         = make(chan string, 100) // Canal para enviar los IDs de los mensajes
-		results            = make(chan struct {
-			Invoice InvoiceData
-			Err     error
-		}, 100) // Canal para recibir los resultados
+		pendingMessageIDs  []string
+		wg                 sync.WaitGroup
+		messageIDsChan     = make(chan string, 100)
+		resultsChan        = make(chan InvoiceData, 100) // CORRECTED: No 'analyzer.' prefix
+		collectorWg        sync.WaitGroup
 	)
 
-	const maxConcurrency = 3 // Número de goroutines concurrentes (ajustar según el límite de la API y recursos)
+	const maxConcurrency = 10 // Number of concurrent workers. Adjust based on API limits.
 
-	// Iniciar las goroutines trabajadoras
-	for range maxConcurrency {
+	// Start worker goroutines to fetch metadata.
+	for i := 0; i < maxConcurrency; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for msgID := range messageIDs {
+			for msgID := range messageIDsChan {
 				meta, err := gmailclient.GetMessageMetadata(srv, msgID)
 				if err != nil {
-					log.Printf("Advertencia: no se pudo obtener metadatos para el mensaje %s: %v", msgID, err)
-					results <- struct {
-						Invoice InvoiceData
-						Err     error
-					}{Invoice: InvoiceData{}, Err: err} // Enviar error al canal de resultados
-					continue
+					log.Printf("ADVERTENCIA: Falló la obtención de metadatos para %s: %v. Se agregará a pendientes.", msgID, err)
+					pendingMessagesMu.Lock()
+					pendingMessageIDs = append(pendingMessageIDs, msgID)
+					pendingMessagesMu.Unlock()
+					continue // Skip to the next message
 				}
 
-				found := false
 				for _, h := range meta.Payload.Headers {
 					if h.Name == "Subject" {
 						matches := re.FindStringSubmatch(h.Value)
@@ -100,61 +106,58 @@ func AnalyzeAndFilterSubjects(srv *gmail.Service, csvFilename string) ([]Invoice
 								Consecutive:    matches[4],
 								CommercialName: matches[5],
 							}
-							results <- struct {
-								Invoice InvoiceData
-								Err     error
-							}{Invoice: invoice} // Enviar la factura al canal de resultados
-							found = true
+							resultsChan <- invoice
 						}
-						break
+						break // Found subject, no need to check other headers
 					}
-				}
-				if !found {
-					// Si no se encontró un asunto o no coincidió, enviar un resultado vacío o nulo si lo manejas así
-					results <- struct {
-						Invoice InvoiceData
-						Err     error
-					}{Invoice: InvoiceData{}} // Indicar que no se encontró una factura válida
 				}
 			}
 		}()
 	}
 
-	// Goroutine para enviar IDs de mensajes al canal
+	// Start a goroutine to send all message IDs to the workers.
 	go func() {
 		for _, msg := range allMessages {
-			messageIDs <- msg.Id
+			messageIDsChan <- msg.Id
 		}
-		close(messageIDs) // Cerrar el canal de IDs una vez que todos han sido enviados
+		close(messageIDsChan)
 	}()
 
-	// Goroutine para recopilar resultados
+	// Start a goroutine to collect all the valid results.
+	collectorWg.Add(1)
 	go func() {
-		processedCount := 0
-		for res := range results {
-			processedCount++
-			if processedCount%100 == 0 {
-				log.Printf("... procesando mensaje %d de %d (concurrente)", processedCount, len(allMessages))
-			}
-			if res.Err == nil && res.Invoice.MessageID != "" { // Solo agregar si no hay error y es una factura válida
-				filteredInvoicesMu.Lock()
-				filteredInvoices = append(filteredInvoices, res.Invoice)
-				filteredInvoicesMu.Unlock()
-			}
+		defer collectorWg.Done()
+		for invoice := range resultsChan {
+			filteredInvoicesMu.Lock()
+			filteredInvoices = append(filteredInvoices, invoice)
+			filteredInvoicesMu.Unlock()
 		}
 	}()
 
-	// Esperar a que todas las goroutines trabajadoras terminen
+	// Wait for all workers to finish processing.
 	wg.Wait()
-	close(results) // Una vez que todos los trabajadores terminan, se puede cerrar el canal de resultados
+	// Once workers are done, we can safely close the results channel.
+	close(resultsChan)
+	// Wait for the collector to finish gathering all results.
+	collectorWg.Wait()
+
+	// After processing, check if any messages failed and save them.
+	if len(pendingMessageIDs) > 0 {
+		log.Printf("%d mensajes fallaron durante la obtención de metadatos. Guardando IDs en '%s'.", len(pendingMessageIDs), pendingCsvFilename)
+		if err := writeMessageIDsToCSV(pendingMessageIDs, pendingCsvFilename); err != nil {
+			// Log this as a critical warning, as it means we lost track of failed items.
+			log.Printf("CRÍTICO: No se pudo guardar el archivo de metadatos pendientes: %v", err)
+		}
+	}
 
 	if len(filteredInvoices) == 0 {
 		log.Println("No se encontraron asuntos que coincidan con el patrón de factura.")
 		return nil, nil
 	}
 
+	// Write successfully processed invoices to the main CSV file.
 	if err := WriteToCSV(filteredInvoices, csvFilename); err != nil {
-		return nil, fmt.Errorf("no se pudo escribir el archivo CSV: %w", err)
+		return nil, fmt.Errorf("no se pudo escribir el archivo CSV principal '%s': %w", csvFilename, err)
 	}
 
 	log.Printf("✅ Fase 1 completada. Se encontraron y guardaron %d facturas en '%s'", len(filteredInvoices), csvFilename)

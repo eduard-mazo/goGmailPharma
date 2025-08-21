@@ -24,3 +24,7 @@ build/
 
 # Archivos de dependencias (Go modules se encargan de esto)
 vendor/
+
+#auths
+credentials.json
+token.json

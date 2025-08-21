@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 
 	"goPharma/analyzer"
 	"goPharma/gmailclient"
@@ -20,90 +19,87 @@ import (
 
 const outputDir = "facturas_xml"
 
-// ProcessInvoice se ejecuta por cada factura de la lista filtrada.
-func ProcessInvoice(srv *gmail.Service, invoiceData analyzer.InvoiceData, wg *sync.WaitGroup) {
-	defer wg.Done()
-
+// ProcessInvoice handles the download and extraction of a single invoice attachment.
+// It now returns an error to indicate failure.
+func ProcessInvoice(srv *gmail.Service, invoiceData analyzer.InvoiceData) error {
 	log.Printf("Procesando: [NIT: %s] [Factura: %s]", invoiceData.NIT, invoiceData.InvoiceNumber)
 
-	// 1. Obtener el mensaje completo para encontrar el adjunto.
+	// 1. Get the full message to find attachment details.
 	msg, err := gmailclient.GetMessageFull(srv, invoiceData.MessageID)
 	if err != nil {
-		log.Printf("Error al obtener el correo completo para factura %s: %v", invoiceData.InvoiceNumber, err)
-		return
+		return fmt.Errorf("al obtener el correo completo para factura %s: %w", invoiceData.InvoiceNumber, err)
 	}
 
-	// 2. Buscar el adjunto .zip
+	// 2. Find the .zip attachment within the message.
 	attachmentId, _, err := FindZipAttachment(msg)
 	if err != nil {
-		log.Printf("Error al buscar adjunto para factura %s: %v", invoiceData.InvoiceNumber, err)
-		return
+		return fmt.Errorf("al buscar adjunto para factura %s: %w", invoiceData.InvoiceNumber, err)
 	}
 
-	// 3. Descargar el adjunto
+	// 3. Download the attachment data.
 	zipData, err := gmailclient.GetAttachment(srv, invoiceData.MessageID, attachmentId)
 	if err != nil {
-		log.Printf("Error al descargar adjunto para factura %s: %v", invoiceData.InvoiceNumber, err)
-		return
+		return fmt.Errorf("al descargar adjunto para factura %s: %w", invoiceData.InvoiceNumber, err)
 	}
 
-	// 4. Descomprimir y guardar el XML
-	invoiceDataPtr := analyzer.InvoiceData(invoiceData)
-	if err := UnzipAndSaveXML(zipData, &invoiceDataPtr); err != nil {
-		log.Printf("Error al guardar XML de factura %s: %v", invoiceData.InvoiceNumber, err)
+	// 4. Unzip the data and save the XML file.
+	if err := UnzipAndSaveXML(zipData, &invoiceData); err != nil {
+		return fmt.Errorf("al guardar XML de factura %s: %w", invoiceData.InvoiceNumber, err)
 	}
+
+	return nil // Success
 }
 
-// FindZipAttachment busca el ID y nombre de un archivo .zip adjunto dentro de un mensaje.
+// FindZipAttachment searches for a .zip file attachment in a Gmail message.
 func FindZipAttachment(msg *gmail.Message) (id, filename string, err error) {
-	// A veces el adjunto está en el nivel superior de partes
 	if msg.Payload != nil {
+		// Attachments are usually in the top-level parts.
 		for _, part := range msg.Payload.Parts {
 			if strings.HasSuffix(strings.ToLower(part.Filename), ".zip") && part.Body != nil && part.Body.AttachmentId != "" {
 				return part.Body.AttachmentId, part.Filename, nil
 			}
 		}
 	}
-	// Si no se encuentra, podría estar en un nivel más profundo (no es común para estos correos, pero es una buena práctica)
 	return "", "", fmt.Errorf("no se encontró un archivo .zip adjunto")
 }
 
-// UnzipAndSaveXML guarda el XML de la factura, clasificándolo por NIT.
+// UnzipAndSaveXML extracts an XML file from zip data and saves it to a structured directory.
 func UnzipAndSaveXML(zipData []byte, data *analyzer.InvoiceData) error {
 	zipReader, err := zip.NewReader(bytes.NewReader(zipData), int64(len(zipData)))
 	if err != nil {
-		return fmt.Errorf("no se pudo leer el zip: %w", err)
+		return fmt.Errorf("no se pudo leer el archivo zip: %w", err)
 	}
 
-	// Crear el subdirectorio para el NIT si no existe
+	// Create a subdirectory for the provider's NIT if it doesn't exist.
 	nitDir := filepath.Join(outputDir, data.NIT)
 	if err := os.MkdirAll(nitDir, 0755); err != nil {
 		return fmt.Errorf("no se pudo crear el directorio para el NIT %s: %w", data.NIT, err)
 	}
 
+	// Find the first .xml file in the zip archive.
 	for _, f := range zipReader.File {
 		if strings.HasSuffix(strings.ToLower(f.Name), ".xml") {
 			xmlFile, err := f.Open()
 			if err != nil {
-				return fmt.Errorf("no se pudo abrir el XML '%s' del zip: %w", f.Name, err)
+				return fmt.Errorf("no se pudo abrir el archivo XML '%s' desde el zip: %w", f.Name, err)
 			}
 			defer xmlFile.Close()
 
 			outputPath := filepath.Join(nitDir, fmt.Sprintf("%s.xml", data.InvoiceNumber))
 			outputFile, err := os.Create(outputPath)
 			if err != nil {
-				return fmt.Errorf("no se pudo crear archivo de salida '%s': %w", outputPath, err)
+				return fmt.Errorf("no se pudo crear el archivo de salida '%s': %w", outputPath, err)
 			}
 			defer outputFile.Close()
 
 			if _, err := io.Copy(outputFile, xmlFile); err != nil {
-				return fmt.Errorf("no se pudo escribir en archivo '%s': %w", outputPath, err)
+				return fmt.Errorf("no se pudo escribir en el archivo de salida '%s': %w", outputPath, err)
 			}
 
 			log.Printf(" -> ¡Éxito! XML guardado en: %s", outputPath)
-			return nil // Salir después de procesar el primer XML encontrado
+			return nil // Success, exit after processing the first XML found.
 		}
 	}
 
-	return fmt.Errorf("no se encontró archivo .xml en el zip para factura %s", data.InvoiceNumber)
+	return fmt.Errorf("no se encontró un archivo .xml en el zip para la factura %s", data.InvoiceNumber)
 }

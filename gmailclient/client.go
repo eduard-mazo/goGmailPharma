@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sync"
 
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
@@ -42,13 +43,25 @@ func NewService(credentialsFile string) (*gmail.Service, error) {
 }
 
 // getClient se encarga de la autenticación OAuth 2.0
+// getClient obtains a client, refreshing and saving the token if necessary.
 func getClient(config *oauth2.Config) *http.Client {
 	tok, err := tokenFromFile(tokenFile)
 	if err != nil {
+		log.Println("No se encontró un token local, obteniendo uno nuevo desde la web...")
 		tok = getTokenFromWeb(config)
 		saveToken(tokenFile, tok)
 	}
-	return config.Client(context.Background(), tok)
+
+	// Create a new TokenSource. This will handle automatic token refreshing.
+	tokenSource := config.TokenSource(context.Background(), tok)
+
+	// We wrap the original TokenSource with our own to save the token on refresh.
+	savingTokenSource := &savingTokenSource{
+		source:    tokenSource,
+		tokenPath: tokenFile,
+	}
+
+	return oauth2.NewClient(context.Background(), savingTokenSource)
 }
 
 func getTokenFromWeb(config *oauth2.Config) *oauth2.Token {
@@ -87,4 +100,35 @@ func saveToken(path string, token *oauth2.Token) {
 	}
 	defer f.Close()
 	json.NewEncoder(f).Encode(token)
+}
+
+// savingTokenSource is a wrapper for oauth2.TokenSource that saves the token
+// whenever it's refreshed.
+type savingTokenSource struct {
+	source    oauth2.TokenSource
+	tokenPath string
+	mu        sync.Mutex // guards the token saving
+}
+
+// Token returns a token. It's part of the oauth2.TokenSource interface.
+func (s *savingTokenSource) Token() (*oauth2.Token, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Get the token from the underlying source.
+	t, err := s.source.Token()
+	if err != nil {
+		return nil, err
+	}
+
+	// If the token has been refreshed, save it.
+	// A simple way to check is if the new token is different from the one we would get from file.
+	// Note: A more robust check might be needed if multiple processes access the file.
+	// For this CLI tool, this approach is generally safe.
+	existingToken, _ := tokenFromFile(s.tokenPath)
+	if existingToken == nil || t.AccessToken != existingToken.AccessToken {
+		saveToken(s.tokenPath, t)
+	}
+
+	return t, nil
 }
