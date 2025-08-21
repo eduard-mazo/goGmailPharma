@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 
 	"golang.org/x/oauth2"
@@ -42,8 +43,7 @@ func NewService(credentialsFile string) (*gmail.Service, error) {
 	return srv, nil
 }
 
-// getClient se encarga de la autenticación OAuth 2.0
-// getClient obtains a client, refreshing and saving the token if necessary.
+// getClient obtiene un cliente, refrescando y guardando el token si es necesario.
 func getClient(config *oauth2.Config) *http.Client {
 	tok, err := tokenFromFile(tokenFile)
 	if err != nil {
@@ -52,10 +52,9 @@ func getClient(config *oauth2.Config) *http.Client {
 		saveToken(tokenFile, tok)
 	}
 
-	// Create a new TokenSource. This will handle automatic token refreshing.
 	tokenSource := config.TokenSource(context.Background(), tok)
 
-	// We wrap the original TokenSource with our own to save the token on refresh.
+	// Envolvemos el TokenSource original para manejar la expiración y guardar el token al refrescar.
 	savingTokenSource := &savingTokenSource{
 		source:    tokenSource,
 		tokenPath: tokenFile,
@@ -64,8 +63,9 @@ func getClient(config *oauth2.Config) *http.Client {
 	return oauth2.NewClient(context.Background(), savingTokenSource)
 }
 
+// getTokenFromWeb solicita un nuevo token al usuario a través de la web.
 func getTokenFromWeb(config *oauth2.Config) *oauth2.Token {
-	authURL := config.AuthCodeURL("state-token", oauth2.AccessTypeOffline)
+	authURL := config.AuthCodeURL("state-token", oauth2.AccessTypeOffline, oauth2.ApprovalForce)
 	fmt.Printf("Ve a la siguiente URL en tu navegador y autoriza la aplicación: \n%v\n", authURL)
 	fmt.Printf("Luego, ingresa el código de autorización que recibas: ")
 
@@ -81,6 +81,7 @@ func getTokenFromWeb(config *oauth2.Config) *oauth2.Token {
 	return tok
 }
 
+// tokenFromFile lee un token desde un archivo.
 func tokenFromFile(file string) (*oauth2.Token, error) {
 	f, err := os.Open(file)
 	if err != nil {
@@ -92,6 +93,7 @@ func tokenFromFile(file string) (*oauth2.Token, error) {
 	return tok, err
 }
 
+// saveToken guarda un token en un archivo.
 func saveToken(path string, token *oauth2.Token) {
 	fmt.Printf("Guardando el token de credenciales en: %s\n", path)
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
@@ -102,29 +104,35 @@ func saveToken(path string, token *oauth2.Token) {
 	json.NewEncoder(f).Encode(token)
 }
 
-// savingTokenSource is a wrapper for oauth2.TokenSource that saves the token
-// whenever it's refreshed.
+// savingTokenSource es un wrapper para oauth2.TokenSource que guarda el token
+// cada vez que se actualiza y maneja la expiración del mismo.
 type savingTokenSource struct {
 	source    oauth2.TokenSource
 	tokenPath string
-	mu        sync.Mutex // guards the token saving
+	mu        sync.Mutex
 }
 
-// Token returns a token. It's part of the oauth2.TokenSource interface.
+// Token es parte de la interfaz oauth2.TokenSource.
 func (s *savingTokenSource) Token() (*oauth2.Token, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Get the token from the underlying source.
+	// Obtiene el token de la fuente subyacente.
 	t, err := s.source.Token()
 	if err != nil {
+		// Si el error indica que el token es inválido o ha sido revocado, lo borramos.
+		if strings.Contains(err.Error(), "invalid_grant") {
+			log.Println("El token de acceso ha expirado o ha sido revocado.")
+			log.Printf("Eliminando '%s'...", s.tokenPath)
+			if err := os.Remove(s.tokenPath); err != nil {
+				log.Printf("ADVERTENCIA: No se pudo eliminar el archivo de token: %v", err)
+			}
+			log.Fatal("Por favor, ejecuta el comando de nuevo para obtener un nuevo token de autenticación.")
+		}
 		return nil, err
 	}
 
-	// If the token has been refreshed, save it.
-	// A simple way to check is if the new token is different from the one we would get from file.
-	// Note: A more robust check might be needed if multiple processes access the file.
-	// For this CLI tool, this approach is generally safe.
+	// Compara con el token existente en disco para ver si ha sido refrescado.
 	existingToken, _ := tokenFromFile(s.tokenPath)
 	if existingToken == nil || t.AccessToken != existingToken.AccessToken {
 		saveToken(s.tokenPath, t)

@@ -2,7 +2,6 @@
 package main
 
 import (
-	"fmt"
 	"log"
 	"os"
 	"sync"
@@ -23,13 +22,13 @@ const (
 
 var srv *gmail.Service
 
-// rootCmd is the base command for the entire application.
+// rootCmd es el comando base para toda la aplicación.
 var rootCmd = &cobra.Command{
 	Use:   "goPharma",
 	Short: "Una herramienta para analizar y descargar facturas desde Gmail.",
 	Long: `goPharma es una aplicación CLI que interactúa con la API de Gmail para
 filtrar correos de facturas, guardar sus metadatos y descargar los adjuntos XML.`,
-	// PersistentPreRun initializes the Gmail service before any command is executed.
+	// PersistentPreRun inicializa el servicio de Gmail antes de ejecutar cualquier comando.
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		var err error
 		srv, err = gmailclient.NewService("credentials.json")
@@ -39,7 +38,7 @@ filtrar correos de facturas, guardar sus metadatos y descargar los adjuntos XML.
 	},
 }
 
-// analyzeCmd defines the "analyze" command.
+// analyzeCmd define el comando "analyze".
 var analyzeCmd = &cobra.Command{
 	Use:   "analyze",
 	Short: "Analiza los asuntos de los correos y filtra las facturas.",
@@ -56,7 +55,7 @@ durante el análisis se guardarán en 'metadata_pendientes.csv'.`,
 	},
 }
 
-// downloadCmd defines the "download" command.
+// downloadCmd define el comando "download".
 var downloadCmd = &cobra.Command{
 	Use:   "download",
 	Short: "Descarga los adjuntos de las facturas listadas en el CSV.",
@@ -68,27 +67,27 @@ var downloadCmd = &cobra.Command{
 	},
 }
 
-// retryCmd is the base command for all retry operations.
+// retryCmd es el comando base para todas las operaciones de reintento.
 var retryCmd = &cobra.Command{
 	Use:   "retry",
 	Short: "Reintenta operaciones que fallaron previamente.",
 	Long:  `Permite procesar los archivos CSV de tareas pendientes (metadatos o descargas).`,
 }
 
-// retryMetadataCmd defines the "retry metadata" command.
+// retryMetadataCmd define el comando "retry metadata".
 var retryMetadataCmd = &cobra.Command{
 	Use:   "metadata",
 	Short: "Reintenta obtener los metadatos de los correos que fallaron.",
 	Run: func(cmd *cobra.Command, args []string) {
 		log.Println("--- Reintentando obtención de metadatos pendientes ---")
-		// NOTE: This requires a new function similar to AnalyzeAndFilterSubjects
-		// but that reads message IDs from the pending file instead of listing all messages.
-		log.Printf("Funcionalidad para reintentar desde '%s' no está completamente implementada.", pendingMetadataCSV)
-		log.Println("Para implementarla, se necesitaría una función que lea los IDs de 'metadata_pendientes.csv' y los procese.")
+		if err := analyzer.RetryPendingMetadata(srv, pendingMetadataCSV, filteredInvoicesCSV); err != nil {
+			log.Fatalf("Error crítico durante el reintento de metadatos: %v", err)
+		}
+		log.Println("🎉 Proceso de reintento de metadatos completado.")
 	},
 }
 
-// retryDownloadsCmd defines the "retry downloads" command.
+// retryDownloadsCmd define el comando "retry downloads".
 var retryDownloadsCmd = &cobra.Command{
 	Use:   "downloads",
 	Short: "Reintenta descargar las facturas que fallaron.",
@@ -99,7 +98,7 @@ var retryDownloadsCmd = &cobra.Command{
 	},
 }
 
-// processInvoices is a shared helper function for downloading invoices from a given CSV file.
+// processInvoices es una función de ayuda compartida para descargar facturas desde un archivo CSV.
 func processInvoices(csvPath string) {
 	invoicesToProcess, err := analyzer.ReadFromCSV(csvPath)
 	if err != nil {
@@ -117,9 +116,16 @@ func processInvoices(csvPath string) {
 
 	log.Printf("Se procesarán %d facturas desde '%s'.", len(invoicesToProcess), csvPath)
 
-	var wg sync.WaitGroup
-	var failedDownloads []analyzer.InvoiceData
-	var failedMu sync.Mutex
+	var (
+		wg              sync.WaitGroup
+		failedDownloads []analyzer.InvoiceData
+		failedMu        sync.Mutex
+	)
+
+	// Limpiamos el archivo de pendientes antes de empezar para no acumular fallos de ejecuciones anteriores.
+	if err := os.Remove(pendingDownloadsCSV); err != nil && !os.IsNotExist(err) {
+		log.Printf("Advertencia: no se pudo limpiar el archivo de descargas pendientes anterior: %v", err)
+	}
 
 	for _, invoice := range invoicesToProcess {
 		wg.Add(1)
@@ -137,13 +143,14 @@ func processInvoices(csvPath string) {
 
 	if len(failedDownloads) > 0 {
 		log.Printf("%d descargas fallaron. Guardando en '%s' para un reintento.", len(failedDownloads), pendingDownloadsCSV)
-		if err := analyzer.WriteToCSV(failedDownloads, pendingDownloadsCSV); err != nil {
+		// Usamos Append en lugar de Write para asegurar que si el archivo existe, no se sobrescriba.
+		if err := analyzer.AppendToCSV(failedDownloads, pendingDownloadsCSV); err != nil {
 			log.Printf("CRÍTICO: No se pudo guardar el archivo de descargas pendientes: %v", err)
 		}
 	}
 }
 
-// The init function sets up the command structure.
+// La función init configura la estructura de comandos.
 func init() {
 	rootCmd.AddCommand(analyzeCmd, downloadCmd, retryCmd)
 	retryCmd.AddCommand(retryMetadataCmd, retryDownloadsCmd)
@@ -151,7 +158,7 @@ func init() {
 
 func main() {
 	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+		// Cobra ya imprime el error, por lo que una salida limpia es suficiente.
 		os.Exit(1)
 	}
 }

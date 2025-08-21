@@ -28,3 +28,4 @@ vendor/
 #auths
 credentials.json
 token.json
+facturas_xml/

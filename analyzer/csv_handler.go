@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-// InvoiceData represents a single filtered invoice.
+// InvoiceData representa una única factura filtrada.
 type InvoiceData struct {
 	MessageID      string
 	NIT            string
@@ -18,7 +18,7 @@ type InvoiceData struct {
 	CommercialName string
 }
 
-// WriteToCSV writes a slice of InvoiceData to a CSV file.
+// WriteToCSV escribe un slice de InvoiceData a un archivo CSV, sobreescribiendo el archivo.
 func WriteToCSV(invoices []InvoiceData, filename string) error {
 	file, err := os.Create(filename)
 	if err != nil {
@@ -26,16 +26,36 @@ func WriteToCSV(invoices []InvoiceData, filename string) error {
 	}
 	defer file.Close()
 
+	return writeData(file, invoices, true)
+}
+
+// AppendToCSV añade un slice de InvoiceData a un archivo CSV existente.
+func AppendToCSV(invoices []InvoiceData, filename string) error {
+	// Comprueba si el archivo existe para saber si hay que escribir la cabecera.
+	_, err := os.Stat(filename)
+	writeHeader := os.IsNotExist(err)
+
+	file, err := os.OpenFile(filename, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return fmt.Errorf("no se pudo abrir o crear el archivo '%s' para añadir datos: %w", filename, err)
+	}
+	defer file.Close()
+
+	return writeData(file, invoices, writeHeader)
+}
+
+// writeData es una función auxiliar para escribir los datos en el archivo.
+func writeData(file *os.File, invoices []InvoiceData, writeHeader bool) error {
 	writer := csv.NewWriter(file)
 	defer writer.Flush()
 
-	// Write header
-	headers := []string{"MessageID", "NIT", "CompanyName", "InvoiceNumber", "Consecutive", "CommercialName"}
-	if err := writer.Write(headers); err != nil {
-		return err
+	if writeHeader {
+		headers := []string{"MessageID", "NIT", "CompanyName", "InvoiceNumber", "Consecutive", "CommercialName"}
+		if err := writer.Write(headers); err != nil {
+			return err
+		}
 	}
 
-	// Write invoice data
 	for _, invoice := range invoices {
 		row := []string{
 			invoice.MessageID,
@@ -46,17 +66,18 @@ func WriteToCSV(invoices []InvoiceData, filename string) error {
 			invoice.CommercialName,
 		}
 		if err := writer.Write(row); err != nil {
-			return err
+			// Loguear y continuar podría ser una opción, pero fallar es más seguro.
+			return fmt.Errorf("error al escribir la fila para la factura %s: %w", invoice.InvoiceNumber, err)
 		}
 	}
-	return nil
+	return writer.Error() // Retorna cualquier error acumulado por el writer.
 }
 
-// ReadFromCSV reads an invoice CSV file and returns a slice of InvoiceData.
+// ReadFromCSV lee un archivo CSV de facturas y devuelve un slice de InvoiceData.
 func ReadFromCSV(filename string) ([]InvoiceData, error) {
 	file, err := os.Open(filename)
 	if err != nil {
-		return nil, err // The error is handled by the caller, os.IsNotExist
+		return nil, err // El error es manejado por el llamador (os.IsNotExist).
 	}
 	defer file.Close()
 
@@ -66,16 +87,15 @@ func ReadFromCSV(filename string) ([]InvoiceData, error) {
 		return nil, err
 	}
 
-	// If the file is empty or only has a header
-	if len(records) < 2 {
+	if len(records) < 2 { // Si el archivo está vacío o solo tiene cabecera.
 		return []InvoiceData{}, nil
 	}
 
 	var invoices []InvoiceData
-	// Start from index 1 to skip the header row
-	for _, record := range records[1:] {
+	// Empieza desde el índice 1 para saltar la fila de la cabecera.
+	for i, record := range records[1:] {
 		if len(record) < 6 {
-			log.Printf("Advertencia: Se encontró una fila con menos de 6 columnas en '%s', será ignorada.", filename)
+			log.Printf("Advertencia: Se encontró una fila (línea %d) con menos de 6 columnas en '%s', será ignorada.", i+2, filename)
 			continue
 		}
 		invoice := InvoiceData{
@@ -90,4 +110,31 @@ func ReadFromCSV(filename string) ([]InvoiceData, error) {
 	}
 
 	return invoices, nil
+}
+
+// ReadMessageIDsFromCSV lee un CSV que solo contiene IDs de mensajes.
+func ReadMessageIDsFromCSV(filename string) ([]string, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	reader := csv.NewReader(file)
+	records, err := reader.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("error al leer los registros del CSV '%s': %w", filename, err)
+	}
+
+	if len(records) < 2 {
+		return []string{}, nil
+	}
+
+	var ids []string
+	for _, record := range records[1:] { // Saltar cabecera
+		if len(record) > 0 && record[0] != "" {
+			ids = append(ids, record[0])
+		}
+	}
+	return ids, nil
 }
