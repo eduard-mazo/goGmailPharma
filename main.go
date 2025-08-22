@@ -2,11 +2,14 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 
 	"goPharma/analyzer"
+	"goPharma/excelgenerator"
 	"goPharma/gmailclient"
 	"goPharma/processor"
 
@@ -15,20 +18,21 @@ import (
 )
 
 const (
-	filteredInvoicesCSV = "facturas_filtradas.csv"
-	pendingMetadataCSV  = "metadata_pendientes.csv"
-	pendingDownloadsCSV = "descargas_pendientes.csv"
+	filteredInvoicesCSV  = "facturas_filtradas.csv"
+	pendingMetadataCSV   = "metadata_pendientes.csv"
+	pendingDownloadsCSV  = "descargas_pendientes.csv"
+	xmlOutputDir         = "facturas_xml"
+	finalExcelReportFile = "reporte_productos.xlsx"
 )
 
 var srv *gmail.Service
 
-// rootCmd es el comando base para toda la aplicación.
+// ... (rootCmd, analyzeCmd, downloadCmd, retryCmd y sus subcomandos permanecen igual) ...
 var rootCmd = &cobra.Command{
 	Use:   "goPharma",
 	Short: "Una herramienta para analizar y descargar facturas desde Gmail.",
 	Long: `goPharma es una aplicación CLI que interactúa con la API de Gmail para
 filtrar correos de facturas, guardar sus metadatos y descargar los adjuntos XML.`,
-	// PersistentPreRun inicializa el servicio de Gmail antes de ejecutar cualquier comando.
 	PersistentPreRun: func(cmd *cobra.Command, args []string) {
 		var err error
 		srv, err = gmailclient.NewService("credentials.json")
@@ -38,13 +42,9 @@ filtrar correos de facturas, guardar sus metadatos y descargar los adjuntos XML.
 	},
 }
 
-// analyzeCmd define el comando "analyze".
 var analyzeCmd = &cobra.Command{
 	Use:   "analyze",
 	Short: "Analiza los asuntos de los correos y filtra las facturas.",
-	Long: `Escanea todos los correos, filtra los que parecen facturas según su asunto,
-y guarda los resultados en 'facturas_filtradas.csv'. Los correos que fallen
-durante el análisis se guardarán en 'metadata_pendientes.csv'.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		log.Println("--- Iniciando Fase 1: Análisis de Asuntos ---")
 		_, err := analyzer.AnalyzeAndFilterSubjects(srv, filteredInvoicesCSV, pendingMetadataCSV)
@@ -55,11 +55,9 @@ durante el análisis se guardarán en 'metadata_pendientes.csv'.`,
 	},
 }
 
-// downloadCmd define el comando "download".
 var downloadCmd = &cobra.Command{
 	Use:   "download",
 	Short: "Descarga los adjuntos de las facturas listadas en el CSV.",
-	Long:  `Lee 'facturas_filtradas.csv' y descarga el archivo .zip para cada factura.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		log.Println("--- Iniciando Fase 2: Descarga de Facturas ---")
 		processInvoices(filteredInvoicesCSV)
@@ -67,14 +65,23 @@ var downloadCmd = &cobra.Command{
 	},
 }
 
-// retryCmd es el comando base para todas las operaciones de reintento.
+// processCmd define el nuevo comando "process".
+var processCmd = &cobra.Command{
+	Use:   "process",
+	Short: "Procesa los XML descargados y genera un reporte en Excel.",
+	Long:  `Lee 'facturas_filtradas.csv', busca los XML correspondientes, extrae los detalles de los productos y los consolida en 'reporte_productos.xlsx'.`,
+	Run: func(cmd *cobra.Command, args []string) {
+		log.Println("--- Iniciando Fase 3: Procesamiento de XML a Excel ---")
+		processXMLsToExcel(filteredInvoicesCSV)
+		log.Println("🎉 Proceso de generación de reporte completado.")
+	},
+}
+
 var retryCmd = &cobra.Command{
 	Use:   "retry",
 	Short: "Reintenta operaciones que fallaron previamente.",
-	Long:  `Permite procesar los archivos CSV de tareas pendientes (metadatos o descargas).`,
 }
 
-// retryMetadataCmd define el comando "retry metadata".
 var retryMetadataCmd = &cobra.Command{
 	Use:   "metadata",
 	Short: "Reintenta obtener los metadatos de los correos que fallaron.",
@@ -87,7 +94,6 @@ var retryMetadataCmd = &cobra.Command{
 	},
 }
 
-// retryDownloadsCmd define el comando "retry downloads".
 var retryDownloadsCmd = &cobra.Command{
 	Use:   "downloads",
 	Short: "Reintenta descargar las facturas que fallaron.",
@@ -98,7 +104,93 @@ var retryDownloadsCmd = &cobra.Command{
 	},
 }
 
-// processInvoices es una función de ayuda compartida para descargar facturas desde un archivo CSV.
+// processXMLsToExcel es la función principal para la nueva funcionalidad.
+func processXMLsToExcel(csvPath string) {
+	invoicesToProcess, err := analyzer.ReadFromCSV(csvPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			log.Printf("El archivo '%s' no existe. Ejecuta 'analyze' y 'download' primero.", csvPath)
+			return
+		}
+		log.Fatalf("Error al leer el archivo CSV '%s': %v", csvPath, err)
+	}
+
+	if len(invoicesToProcess) == 0 {
+		log.Printf("No hay facturas en '%s' para procesar.", csvPath)
+		return
+	}
+
+	log.Printf("Se procesarán los XML de %d facturas.", len(invoicesToProcess))
+
+	var allProductLines []excelgenerator.ProductData
+	var productMu sync.Mutex
+
+	var wg sync.WaitGroup
+	for _, invoice := range invoicesToProcess {
+		wg.Add(1)
+		go func(inv analyzer.InvoiceData) {
+			defer wg.Done()
+			xmlPath := filepath.Join(xmlOutputDir, inv.NIT, fmt.Sprintf("%s.xml", inv.InvoiceNumber))
+
+			if _, err := os.Stat(xmlPath); os.IsNotExist(err) {
+				log.Printf("ADVERTENCIA: No se encontró el archivo XML para la factura %s en la ruta '%s'. Se omitirá.", inv.InvoiceNumber, xmlPath)
+				return
+			}
+
+			products, err := processor.ParseInvoiceXML(xmlPath)
+			if err != nil {
+				log.Printf("ERROR al parsear el XML de la factura %s: %v", inv.InvoiceNumber, err)
+				return
+			}
+
+			log.Printf(" -> Se extrajeron %d productos de la factura %s", len(products), inv.InvoiceNumber)
+
+			productMu.Lock()
+			for _, p := range products {
+				allProductLines = append(allProductLines, excelgenerator.ProductData{
+					ProviderNIT:        inv.NIT,
+					ProviderName:       inv.CompanyName,
+					InvoiceNumber:      inv.InvoiceNumber,
+					ProductDescription: p.Description,
+					Quantity:           p.Quantity,
+					UnitPrice:          p.UnitPrice,
+					TotalLineAmount:    p.Total,
+					Code:               p.Code,
+				})
+			}
+			productMu.Unlock()
+
+		}(invoice)
+	}
+	wg.Wait()
+
+	if len(allProductLines) == 0 {
+		log.Println("No se pudo extraer información de productos de ningún archivo XML.")
+		return
+	}
+
+	log.Printf("Se extrajo un total de %d líneas de productos. Creando archivo Excel...", len(allProductLines))
+	if err := excelgenerator.CreateProductExcel(allProductLines, finalExcelReportFile); err != nil {
+		log.Fatalf("CRÍTICO: No se pudo crear el archivo Excel: %v", err)
+	}
+
+	log.Printf("✅ Reporte de Excel generado exitosamente en '%s'", finalExcelReportFile)
+}
+
+// La función init configura la estructura de comandos.
+func init() {
+	// Se añade el nuevo comando 'process'
+	rootCmd.AddCommand(analyzeCmd, downloadCmd, processCmd, retryCmd)
+	retryCmd.AddCommand(retryMetadataCmd, retryDownloadsCmd)
+}
+
+func main() {
+	if err := rootCmd.Execute(); err != nil {
+		os.Exit(1)
+	}
+}
+
+// ... (la función processInvoices para el comando download permanece igual) ...
 func processInvoices(csvPath string) {
 	invoicesToProcess, err := analyzer.ReadFromCSV(csvPath)
 	if err != nil {
@@ -116,13 +208,10 @@ func processInvoices(csvPath string) {
 
 	log.Printf("Se procesarán %d facturas desde '%s'.", len(invoicesToProcess), csvPath)
 
-	var (
-		wg              sync.WaitGroup
-		failedDownloads []analyzer.InvoiceData
-		failedMu        sync.Mutex
-	)
+	var wg sync.WaitGroup
+	var failedDownloads []analyzer.InvoiceData
+	var failedMu sync.Mutex
 
-	// Limpiamos el archivo de pendientes antes de empezar para no acumular fallos de ejecuciones anteriores.
 	if err := os.Remove(pendingDownloadsCSV); err != nil && !os.IsNotExist(err) {
 		log.Printf("Advertencia: no se pudo limpiar el archivo de descargas pendientes anterior: %v", err)
 	}
@@ -143,22 +232,8 @@ func processInvoices(csvPath string) {
 
 	if len(failedDownloads) > 0 {
 		log.Printf("%d descargas fallaron. Guardando en '%s' para un reintento.", len(failedDownloads), pendingDownloadsCSV)
-		// Usamos Append en lugar de Write para asegurar que si el archivo existe, no se sobrescriba.
 		if err := analyzer.AppendToCSV(failedDownloads, pendingDownloadsCSV); err != nil {
 			log.Printf("CRÍTICO: No se pudo guardar el archivo de descargas pendientes: %v", err)
 		}
-	}
-}
-
-// La función init configura la estructura de comandos.
-func init() {
-	rootCmd.AddCommand(analyzeCmd, downloadCmd, retryCmd)
-	retryCmd.AddCommand(retryMetadataCmd, retryDownloadsCmd)
-}
-
-func main() {
-	if err := rootCmd.Execute(); err != nil {
-		// Cobra ya imprime el error, por lo que una salida limpia es suficiente.
-		os.Exit(1)
 	}
 }

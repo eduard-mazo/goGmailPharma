@@ -70,36 +70,43 @@ func UnzipAndSaveXML(zipData []byte, data *analyzer.InvoiceData) error {
 		return fmt.Errorf("no se pudo leer el archivo zip: %w", err)
 	}
 
-	// Create a subdirectory for the provider's NIT if it doesn't exist.
+	// Crear subdirectorio para el NIT
 	nitDir := filepath.Join(outputDir, data.NIT)
 	if err := os.MkdirAll(nitDir, 0755); err != nil {
 		return fmt.Errorf("no se pudo crear el directorio para el NIT %s: %w", data.NIT, err)
 	}
 
-	// Find the first .xml file in the zip archive.
-	for _, f := range zipReader.File {
-		if strings.HasSuffix(strings.ToLower(f.Name), ".xml") {
-			xmlFile, err := f.Open()
-			if err != nil {
-				return fmt.Errorf("no se pudo abrir el archivo XML '%s' desde el zip: %w", f.Name, err)
-			}
-			defer xmlFile.Close()
+	found := false // <-- bandera
 
-			outputPath := filepath.Join(nitDir, fmt.Sprintf("%s.xml", data.InvoiceNumber))
+	for _, f := range zipReader.File {
+		ext := strings.ToLower(filepath.Ext(f.Name))
+		switch ext {
+		case ".xml", ".pdf":
+			zipFile, err := f.Open()
+			if err != nil {
+				return fmt.Errorf("no se pudo abrir el archivo '%s' desde el zip: %w", f.Name, err)
+			}
+			defer zipFile.Close()
+
+			outputPath := filepath.Join(nitDir, fmt.Sprintf("%s%s", data.InvoiceNumber, ext))
 			outputFile, err := os.Create(outputPath)
 			if err != nil {
 				return fmt.Errorf("no se pudo crear el archivo de salida '%s': %w", outputPath, err)
 			}
 			defer outputFile.Close()
 
-			if _, err := io.Copy(outputFile, xmlFile); err != nil {
+			if _, err := io.Copy(outputFile, zipFile); err != nil {
 				return fmt.Errorf("no se pudo escribir en el archivo de salida '%s': %w", outputPath, err)
 			}
 
-			log.Printf(" -> ¡Éxito! XML guardado en: %s", outputPath)
-			return nil // Success, exit after processing the first XML found.
+			log.Printf(" -> ¡Éxito! Archivo guardado en: %s", outputPath)
+			found = true // <-- marcar como encontrado
 		}
 	}
 
-	return fmt.Errorf("no se encontró un archivo .xml en el zip para la factura %s", data.InvoiceNumber)
+	if !found {
+		return fmt.Errorf("no se encontró un archivo .xml | .pdf en el zip para la factura %s", data.InvoiceNumber)
+	}
+
+	return nil
 }
