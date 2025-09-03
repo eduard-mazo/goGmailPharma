@@ -30,7 +30,7 @@ GoPharma es una herramienta de línea de comandos (CLI) desarrollada en Go para 
 1.  **Clona el repositorio:**
 
     ```sh
-    git clone NO EN GIT
+    git clone https://github.com/eduard-mazo/goGmailPharma
     cd goPharma
     ```
 
