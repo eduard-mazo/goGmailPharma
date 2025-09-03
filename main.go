@@ -124,8 +124,8 @@ func processXMLsToExcel(csvPath string) {
 
 	var allProductLines []excelgenerator.ProductData
 	var productMu sync.Mutex
-
 	var wg sync.WaitGroup
+
 	for _, invoice := range invoicesToProcess {
 		wg.Add(1)
 		go func(inv analyzer.InvoiceData) {
@@ -151,15 +151,15 @@ func processXMLsToExcel(csvPath string) {
 					ProviderNIT:        inv.NIT,
 					ProviderName:       inv.CompanyName,
 					InvoiceNumber:      inv.InvoiceNumber,
+					ProductCode:        p.Code, // Pasar el nuevo campo
 					ProductDescription: p.Description,
 					Quantity:           p.Quantity,
 					UnitPrice:          p.UnitPrice,
 					TotalLineAmount:    p.Total,
-					Code:               p.Code,
+					Properties:         p.Properties, // Pasar el nuevo mapa
 				})
 			}
 			productMu.Unlock()
-
 		}(invoice)
 	}
 	wg.Wait()
